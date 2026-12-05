@@ -12,11 +12,15 @@ In any executor with `hookmetamethod` / `getrawmetatable` (Delta, Wave, Fluxus, 
 Swift, AWP…):
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/<you>/<repo>/main/TriggerFinder.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/hqjake/roblox-triggerfinder/master/TriggerFinder.lua"))()
 ```
 
-or just paste the file contents into the executor's editor and hit Execute. **RightShift** hides
-and shows the window.
+or open `TriggerFinder.lua`, copy all of it, paste into the executor's editor and hit Execute.
+**RightShift** hides and shows the window.
+
+Executor functions it uses, in preference order: `hookmetamethod` → `getrawmetatable`/`setreadonly`,
+plus `getnamecallmethod`, `newcclosure`, `getgenv`, `loadstring`, `writefile`/`readfile`/`isfile`.
+Anything missing degrades instead of erroring — with no hook at all it still scans and fires.
 
 ## What you get
 
