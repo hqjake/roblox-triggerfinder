@@ -61,7 +61,7 @@ local CFG = {
 	savePath = "TriggerFinder_" .. tostring(game.PlaceId) .. ".json",
 	keybind = Enum.KeyCode.RightShift,
 	maxRows = 200,
-	maxPreview = 220,
+	maxArgs = 64,
 	maxRecords = 400,
 }
 
@@ -87,6 +87,8 @@ local State = {
 	tab = "spy",
 	loops = {},
 	argTarget = nil,
+	argsDirty = false,
+	firing = false,
 	records = 0,
 }
 
@@ -147,9 +149,21 @@ local function resolvePath(path)
 		return game:FindFirstChild(head)
 	end
 	local cur = svc
+	local segs = {}
 	for part in string.gmatch(rest, "([^%.]+)") do
-		cur = cur:FindFirstChild(part)
-		if not cur then return nil end
+		segs[#segs + 1] = part
+	end
+	for i = 1, #segs do
+		local found = cur:FindFirstChild(segs[i])
+		if not found then
+			-- this child's own name contained a dot: retry with more segments joined
+			local joined = table.concat(segs, ".", i)
+			found = cur:FindFirstChild(joined)
+			if not found then return nil end
+			cur = found
+			break
+		end
+		cur = found
 	end
 	return cur
 end
@@ -158,13 +172,11 @@ end
 -- Live arg values are kept as-is for firing; these strings are only for
 -- display and for the editable args box.
 local function quote(s)
-	if #s > 90 then s = string.sub(s, 1, 90) .. "…" end
 	return string.format("%q", s)
 end
 
 local function ser(v, depth, seen)
 	depth = depth or 0
-	if depth > 4 then return "…" end
 	local t = typeof(v)
 	if t == "nil" then return "nil" end
 	if t == "boolean" or t == "number" then return tostring(v) end
@@ -178,8 +190,9 @@ local function ser(v, depth, seen)
 		return tostring(v)
 	end
 	if t == "table" then
+		if depth > 4 then return "{}" end
 		seen = seen or {}
-		if seen[v] then return "<cycle>" end
+		if seen[v] then return "{}" end
 		seen[v] = true
 		local parts = {}
 		local n = 0
@@ -192,10 +205,7 @@ local function ser(v, depth, seen)
 				local ks = type(k) == "string" and string.format("[%q]=", k) or "[" .. ser(k, depth + 1, seen) .. "]="
 				parts[#parts + 1] = ks .. ser(val, depth + 1, seen)
 			end
-			if #parts > 24 then
-				parts[#parts + 1] = "…"
-				break
-			end
+			if #parts > 24 then break end
 		end
 		seen[v] = nil
 		return "{" .. table.concat(parts, ", ") .. "}"
@@ -221,14 +231,11 @@ end
 
 local function serArgs(args)
 	local parts = {}
-	for i = 1, math.min(#args, 16) do
+	local n = args.n or #args
+	for i = 1, math.min(n, CFG.maxArgs) do
 		parts[i] = ser(args[i], 0)
 	end
-	local s = table.concat(parts, ", ")
-	if #s > CFG.maxPreview then
-		s = string.sub(s, 1, CFG.maxPreview) .. " …"
-	end
-	return s
+	return table.concat(parts, ", ")
 end
 
 -- environment used by the editable args box, exported through getgenv -------
@@ -294,6 +301,8 @@ local function entryFor(inst)
 				if not State.loops[cand.key] then
 					table.remove(State.order, i)
 					State.pinned[cand.key] = nil
+					State.records = #State.order
+					if State.argTarget == cand.key then State.argTarget = nil end
 					break
 				end
 			end
@@ -303,7 +312,7 @@ local function entryFor(inst)
 end
 
 local function record(inst, args)
-	if not State.spyOn then return end
+	if not State.spyOn or State.firing then return end
 	local e = entryFor(inst)
 	e.args = args
 	e.preview = serArgs(args)
@@ -315,6 +324,25 @@ end
 
 local hookOld
 local hooked = false
+local ConnRender, ConnInput
+
+local function uninstallHook()
+	if not hooked then return end
+	hooked = false
+	local old = hookOld
+	hookOld = nil
+	if type(old) ~= "function" then return end
+	if HAS.hookmethod then
+		pcall(hookmetamethod, game, "__namecall", old)
+	elseif HAS.rawmt then
+		pcall(function()
+			local mt = getrawmetatable(game)
+			setreadonly(mt, false)
+			mt.__namecall = old
+			setreadonly(mt, true)
+		end)
+	end
+end
 
 local function installHook()
 	if hooked then return true, "already installed" end
@@ -339,6 +367,11 @@ local function installHook()
 		local ok, old = pcall(hookmetamethod, game, "__namecall", HAS.closure(namecallHook))
 		if not ok then
 			return false, tostring(old)
+		end
+		if type(old) ~= "function" then
+			-- put the untouched metatable back so namecalls keep working
+			pcall(hookmetamethod, game, "__namecall", old)
+			return false, "hook returned no original"
 		end
 		hookOld = old
 		hooked = true
@@ -366,19 +399,19 @@ end
 local function fire(inst, args)
 	if not inst then return false, "no instance" end
 	local packed = snapshot(inst, args)
+	State.firing = true
 	if inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") then
 		local ok, err = pcall(function()
 			inst:FireServer(table.unpack(packed, 1, packed.n))
 		end)
+		State.firing = false
 		return ok, err
 	elseif inst:IsA("RemoteFunction") then
+		-- called from the caller's thread already; report the real result
 		local ok, err = pcall(function()
-			task.spawn(function()
-				pcall(function()
-					inst:InvokeServer(table.unpack(packed, 1, packed.n))
-				end)
-			end)
+			return inst:InvokeServer(table.unpack(packed, 1, packed.n))
 		end)
+		State.firing = false
 		return ok, err
 	end
 	return false, "not a remote"
@@ -588,7 +621,6 @@ local function button(parent, label, color, width)
 	}, parent)
 	corner(b, 5)
 	new("UIStroke", { Color = CFG.theme.line, Thickness = 1 }, b)
-	b.MouseEnter = nil
 	return b
 end
 
@@ -771,7 +803,7 @@ local function buildGui()
 		Position = UDim2.fromOffset(10, 100),
 		BackgroundColor3 = CFG.theme.panel,
 		BorderSizePixel = 0,
-		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
 		ScrollBarThickness = 4,
 		ScrollBarImageColor3 = CFG.theme.line,
 		ScrollingDirection = Enum.ScrollingDirection.Y,
@@ -822,6 +854,9 @@ local function buildGui()
 	}, box)
 	corner(argsBox, 5)
 	pad(argsBox, 5)
+	argsBox:GetPropertyChangedSignal("Text"):Connect(function()
+		State.argsDirty = true
+	end)
 	Refs.argsBox = argsBox
 
 	-- footer
@@ -851,7 +886,7 @@ local function buildGui()
 			log("bad args: %s", tostring(err))
 			return
 		end
-		if #args == 0 and e and #e.args > 0 then
+		if #args == 0 and not State.argsDirty and e and #e.args > 0 then
 			args = e.args
 		end
 		local ok, ferr = fire(target, args)
@@ -877,7 +912,7 @@ local function buildGui()
 			log("bad args: %s", tostring(err))
 			return
 		end
-		if #args == 0 and e and #e.args > 0 then
+		if #args == 0 and not State.argsDirty and e and #e.args > 0 then
 			args = e.args
 		end
 		local interval = tonumber(Refs.interval.Text) or 0.2
@@ -998,6 +1033,7 @@ local function makeRow(index, key, inst, args, preview, badge, hot, forever)
 	editBtn.MouseButton1Click:Connect(function()
 		local e = rowEntry(key, inst)
 		State.argTarget = key
+		State.argsDirty = false
 		Refs.argTarget.Text = key
 		Refs.argTarget.TextColor3 = CFG.theme.text
 		Refs.argsBox.Text = e and e.preview or ""
@@ -1110,7 +1146,7 @@ local function render()
 		end
 	end
 
-	if ListLayout then
+	if ListLayout and not Rows.AutomaticCanvasSize then
 		Rows.CanvasSize = UDim2.new(0, 0, 0, ListLayout.AbsoluteContentSize.Y + 12)
 	end
 end
@@ -1137,8 +1173,7 @@ local function boot()
 	Refs.win.Visible = true
 
 	local acc = 0
-	Gui:GetPropertyChangedSignal("Enabled"):Connect(function() end)
-	RunService.RenderStepped:Connect(function(dt)
+	ConnRender = RunService.RenderStepped:Connect(function(dt)
 		acc = acc + dt
 		if State.dirty and acc > 0.15 then
 			acc = 0
@@ -1153,7 +1188,7 @@ local function boot()
 		end
 	end)
 
-	UserInputService.InputBegan:Connect(function(input, processed)
+	ConnInput = UserInputService.InputBegan:Connect(function(input, processed)
 		if processed then return end
 		if input.KeyCode == CFG.keybind then
 			Gui.Enabled = not Gui.Enabled
@@ -1169,6 +1204,9 @@ local function boot()
 		installHook = installHook,
 		destroy = function()
 			stopAll()
+			uninstallHook()
+			if ConnRender then ConnRender:Disconnect() end
+			if ConnInput then ConnInput:Disconnect() end
 			if Gui then Gui:Destroy() end
 			Genv.TriggerFinder = nil
 		end,

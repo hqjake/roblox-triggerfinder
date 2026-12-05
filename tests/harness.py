@@ -71,6 +71,7 @@ REAL.FireServer = function(self, ...)
 	table.insert(FIRED, { inst = self, args = table.pack(...) })
 end
 REAL.InvokeServer = function(self, ...)
+	if rawget(self, "throw") then error("server blew up") end
 	table.insert(FIRED, { inst = self, args = table.pack(...) })
 	return "ok"
 end
@@ -116,6 +117,7 @@ REAL.CaptureFocus = function(self) end
 REAL.ReleaseFocus = function(self) end
 REAL.Fire = function(self, ...) newsignal(self, "Fire"):Fire(...) end
 
+ORIG_NAMECALL_PLACEHOLDER = true
 INSTANCE_MT_PROTO = {
 	__index = function(self, key)
 		local p = self.__props[key]
@@ -146,12 +148,17 @@ INSTANCE_MT_PROTO = {
 			return
 		end
 		if key == "Name" then rawset(self, "Name", value) return end
+		local old = self.__props[key]
 		self.__props[key] = value
+		if old ~= value and (key == "Text" or key == "Enabled") and self.__sigs["p:" .. key] then
+			self.__sigs["p:" .. key]:Fire()
+		end
 	end,
 	__tostring = function(self) return self.Name end,
 	__namecall = function(self, ...) local m = NL[#NL] return REAL[m](self, ...) end,
 }
 
+ORIG_NAMECALL = INSTANCE_MT_PROTO.__namecall
 function Instance_new(class)
 	local inst = make(class, {})
 	if class == "ScreenGui" or class == "TextLabel" then end
@@ -253,6 +260,7 @@ local spinRemote = make("RemoteEvent", {}) spinRemote.Name = "SpinWheel" spinRem
 local junkRemote = make("RemoteEvent", {}) junkRemote.Name = "Ping" junkRemote.Parent = RS
 local buyFunc = make("RemoteFunction", {}) buyFunc.Name = "PurchaseItem" buyFunc.Parent = shop
 local actFolder = make("Folder", {}) actFolder.Name = "Props" actFolder.Parent = WS
+local dottedPart = make("Part", {}) dottedPart.Name = "Buy.Item" dottedPart.Parent = shop
 local instRemote = make("RemoteEvent", {}) instRemote.Name = "InstArgEvent" instRemote.Parent = shop
 local touchRemote = make("RemoteEvent", {}) touchRemote.Name = "ClaimChest" touchRemote.Parent = actFolder
 
@@ -469,7 +477,7 @@ if T then
 				if k.__props.Text == "0.2" then intervalBox = k elseif k.__props.Text == "10" then countBox = k end
 			end
 		end
-		if countBox then countBox.__props.Text = "3" end
+		if countBox then countBox.Text = "3" end
 		local n1 = #FIRED
 		rawget(loopBtn.__sigs, "MouseButton1Click"):Fire()
 		step(40)
@@ -517,6 +525,104 @@ if T then
 		check("paused capture records nothing", #st.order == n2, "entries=" .. #st.order)
 	end
 
+
+	-- re-enable capture (the previous test paused it)
+	local capBtn
+	for _, k in ipairs(win:GetDescendants()) do
+		if k.ClassName == "TextButton" and tostring(k.__props.Text):find("CAPTURE", 1, true) then capBtn = k end
+	end
+	if capBtn then rawget(capBtn.__sigs, "MouseButton1Click"):Fire(); step(2) end
+	print("DBG spy=" .. tostring(st.spyOn))
+
+	-- long argument must survive capture -> editor -> parse -> fire intact
+	local longStr = string.rep("x", 200)
+	buyRemote:FireServer(longStr, { a = 1, nested = { deep = { deeper = { deepest = 1 } } } })
+	step(12)
+	local longRow
+	for _, kid in ipairs(body:GetChildren()) do
+		for _, d in ipairs(kid:GetDescendants()) do
+			if d.ClassName == "TextLabel" and tostring(d.__props.Text):find("BuyItem", 1, true) then longRow = kid end
+		end
+	end
+	if longRow and argsBox and fireBtn then
+		rawget(findButton(longRow, "✎").__sigs, "MouseButton1Click"):Fire()
+		step(2)
+		local boxed = argsBox.__props.Text
+		check("no ellipsis in edited text", not tostring(boxed):find("…", 1, true), boxed)
+		local n4 = #FIRED
+		rawget(fireBtn.__sigs, "MouseButton1Click"):Fire()
+		step(2)
+		local l4 = FIRED[#FIRED]
+		check("long string replay intact", l4 and l4.args[1] == longStr and #FIRED == n4 + 1,
+			l4 and (tostring(l4.args[1]):len() .. " bytes"))
+		check("nested table replay intact", l4 and type(l4.args[2]) == "table" and l4.args[2].nested ~= nil)
+	end
+
+	-- cyclic table must still be parseable
+	local cyc = {}; cyc.self = cyc
+	buyRemote:FireServer(cyc)
+	step(12)
+	local cycRow
+	print("DBG rows=" .. #body:GetChildren() .. " order=" .. #st.order)
+	for _, kid in ipairs(body:GetChildren()) do
+		for _, d in ipairs(kid:GetDescendants()) do
+			if d.ClassName == "TextLabel" and tostring(d.__props.Text):find("BuyItem", 1, true) then cycRow = kid end
+		end
+	end
+	print("DBG cycRow=" .. tostring(cycRow and cycRow.ClassName) .. " kids=" .. tostring(cycRow and #cycRow:GetDescendants()))
+	if cycRow and argsBox and fireBtn then
+		local eb = findButton(cycRow, "✎")
+		print("DBG editBtn=" .. tostring(eb))
+		rawget(eb.__sigs, "MouseButton1Click"):Fire()
+		step(2)
+		local n5 = #FIRED
+		rawget(fireBtn.__sigs, "MouseButton1Click"):Fire()
+		step(2)
+		check("cycle preview fires", #FIRED == n5 + 1, "delta=" .. (#FIRED - n5))
+	end
+
+	-- an intentionally empty box must fire zero arguments
+	local rowFrames = {}
+	for _, k in ipairs(body:GetChildren()) do if k.ClassName == "Frame" then table.insert(rowFrames, k) end end
+	if argsBox and fireBtn and rowFrames[1] then
+		rawget(findButton(rowFrames[1], "✎").__sigs, "MouseButton1Click"):Fire()
+		step(2)
+		print("DBG conns=" .. tostring(argsBox.__sigs["p:Text"] and #argsBox.__sigs["p:Text"].fns))
+		argsBox.Text = ""
+		print("DBG dirtyAfterSet=" .. tostring(st.argsDirty) .. " sigs=" .. tostring(argsBox.__sigs["p:Text"] and #argsBox.__sigs["p:Text"].fns))
+		step(2)
+		local n6 = #FIRED
+		rawget(fireBtn.__sigs, "MouseButton1Click"):Fire()
+		step(2)
+		local l6 = FIRED[#FIRED]
+		check("empty box fires no args", #FIRED == n6 + 1 and l6 and l6.args.n == 0,
+			"delta=" .. (#FIRED - n6) .. " n=" .. tostring(l6 and l6.args.n) .. " dirty=" .. tostring(st.argsDirty)
+			.. " box=" .. tostring(argsBox.__props.Text))
+		for _, l in ipairs(st.log) do if tostring(l):find("bad args", 1, true) then print("LOG4 " .. l) end end
+	end
+
+	-- the tool must not record its own fires
+	local spyKey = buyRemote:GetFullName()
+	local spyRow = st.pinned[spyKey]
+	local beforeCount = spyRow and spyRow.count
+	local beforePreview = spyRow and spyRow.preview
+	local rowBtn = findButton(rowFrames[1], "▶")
+	for _ = 1, 4 do rawget(rowBtn.__sigs, "MouseButton1Click"):Fire() end
+	step(3)
+	local after = st.pinned[spyKey]
+	check("own fires not counted", after and after.count == beforeCount,
+		tostring(beforeCount) .. "->" .. tostring(after and after.count))
+
+	-- RemoteFunction that throws must report failure
+	local throwing = make("RemoteFunction", {}) throwing.Name = "Boom" throwing.Parent = shop
+	rawset(throwing, "throw", true)
+	local okThr, errThr = T.fire(throwing, { 1 })
+	check("RemoteFunction failure reported", okThr == false, tostring(errThr))
+
+	-- names containing a dot must resolve
+	local _, got = pcall(function() return G.__tf_p("ReplicatedStorage.Shop.Buy.Item") end)
+	check("dotted name resolves", got == dottedPart, tostring(got))
+
 	-- remote function path
 	local n3 = #FIRED
 	T.fire(buyFunc, { 9 })
@@ -530,6 +636,9 @@ if T then
 	T.destroy()
 	step(2)
 	check("destroy removed gui", pg.__kids[1] == nil)
+	check("hook restored on destroy", getmetatable(game).__namecall == ORIG_NAMECALL)
+	local alive = pcall(function() return shop:FindFirstChild("BuyItem") end)
+	check("namecalls still work after destroy", alive)
 end
 
 print(("checks=%d failures=%d"):format(checks, fails))
